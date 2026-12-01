@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCommand, extractLinkedIssueNumber } from '../scripts/lib/command-parser.mjs';
+import { parseCommand, extractLinkedIssueNumber, extractAllLinkedIssueNumbers } from '../scripts/lib/command-parser.mjs';
 import {
   handleIssueComment,
   createGitHubClient,
@@ -42,12 +42,15 @@ function createMockClient(initialState = {}) {
     activeWocsIssues: initialState.activeWocsIssues || [],
     autoTrackActiveWocs: Boolean(initialState.autoTrackActiveWocs),
     comments: [],
+    events: initialState.events ? [...initialState.events] : [],
     labelsAdded: [],
     labelsRemoved: [],
     workflowDispatches: [],
+    now: initialState.now || null,
     dispatchWorkflowError: initialState.dispatchWorkflowError || null,
     listIssuesError: initialState.listIssuesError || null,
     addAssigneesError: initialState.addAssigneesError || null,
+    updateCommentError: initialState.updateCommentError || null,
     assigneesRaceWinner: initialState.assigneesRaceWinner || null
   };
 
@@ -67,18 +70,55 @@ function createMockClient(initialState = {}) {
       return { ...state.issue, number: issueNumber };
     },
     async createComment(issueNumber, body) {
-      state.comments.push({ issueNumber, body });
-      return { id: state.comments.length, body };
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
+      const commentObj = {
+        id: state.comments.length + 1,
+        issueNumber,
+        body,
+        created_at: getNow(),
+        user: { login: 'github-actions[bot]', type: 'Bot' }
+      };
+      state.comments.push(commentObj);
+      return commentObj;
+    },
+    async updateComment(commentId, body) {
+      if (state.updateCommentError) {
+        throw new Error(state.updateCommentError);
+      }
+      const commentObj = state.comments.find(c => c.id === commentId);
+      if (!commentObj) {
+        const err = new Error('Comment not found');
+        err.status = 404;
+        throw err;
+      }
+      commentObj.body = body;
+      commentObj.updated_at = typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString());
+      return { ...commentObj };
     },
     async addAssignees(issueNumber, assignees) {
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
       if (state.addAssigneesError) {
         throw new Error(state.addAssigneesError);
       }
       const target = state.issues.get(issueNumber) || state.issue;
       if (state.assigneesRaceWinner) {
         target.assignees = [{ login: state.assigneesRaceWinner }];
+        state.events.push({
+          event: 'assigned',
+          created_at: getNow(),
+          actor: { login: state.assigneesRaceWinner, type: 'User' },
+          assignee: { login: state.assigneesRaceWinner }
+        });
       } else {
         target.assignees = assignees.map(login => ({ login }));
+        for (const login of assignees) {
+          state.events.push({
+            event: 'assigned',
+            created_at: getNow(),
+            actor: { login: 'github-actions[bot]', type: 'Bot' },
+            assignee: { login }
+          });
+        }
       }
       state.issues.set(issueNumber, target);
       state.issue = target;
@@ -93,9 +133,18 @@ function createMockClient(initialState = {}) {
       return target;
     },
     async removeAssignees(issueNumber, assignees) {
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
       const target = state.issues.get(issueNumber) || state.issue;
       const loginsToRemove = new Set(assignees);
       target.assignees = (target.assignees || []).filter(a => !loginsToRemove.has(a.login));
+      for (const login of assignees) {
+        state.events.push({
+          event: 'unassigned',
+          created_at: getNow(),
+          actor: { login: 'github-actions[bot]', type: 'Bot' },
+          assignee: { login }
+        });
+      }
       state.issues.set(issueNumber, target);
       state.issue = target;
 
@@ -103,6 +152,12 @@ function createMockClient(initialState = {}) {
         state.activeWocsIssues = state.activeWocsIssues.filter(i => i.number !== issueNumber);
       }
       return target;
+    },
+    async listIssueComments(issueNumber) {
+      return state.comments.filter(c => c.issueNumber === issueNumber);
+    },
+    async listIssueEvents(issueNumber) {
+      return [...state.events];
     },
     async listOpenWocsIssuesForAssignee(username) {
       if (state.listIssuesError) {
@@ -205,6 +260,12 @@ describe('Command Parser Tests', () => {
     assert.equal(extractLinkedIssueNumber('Resolves #789\nSome notes'), 789);
     assert.equal(extractLinkedIssueNumber('No linked issue here'), null);
   });
+
+  test('extracts all linked issue numbers from PR body', () => {
+    assert.deepEqual(extractAllLinkedIssueNumbers('Closes #101, Fixes #42 and Resolves #789'), [101, 42, 789]);
+    assert.deepEqual(extractAllLinkedIssueNumbers('Fixes: #42\nClosed #99\nCloses #42'), [42, 99]);
+    assert.deepEqual(extractAllLinkedIssueNumbers('No linked issues here'), []);
+  });
 });
 
 describe('Issue Command Bot Tests', () => {
@@ -216,6 +277,7 @@ describe('Issue Command Bot Tests', () => {
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_approved');
     assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /wocs-auto-assignment:v1/);
     assert.match(client.state.comments[0].body, /claim has been successfully approved/i);
     assert.deepEqual(client.state.issue.assignees, [{ login: 'newContributor' }]);
   });
@@ -227,6 +289,7 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_approved');
+    assert.equal(client.state.comments.length, 1);
     assert.match(client.state.comments[0].body, /claim has been successfully approved/i);
   });
 
@@ -237,6 +300,7 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_lost_race');
+    assert.equal(client.state.comments.length, 1);
     assert.match(client.state.comments[0].body, /already been assigned to @competitorBob/i);
   });
 
@@ -312,11 +376,12 @@ describe('Issue Command Bot Tests', () => {
     assert.match(client.state.comments[0].body, /multiple conflicting difficulty labels/i);
   });
 
-  test('maximum active issue limit (> 2 active WOCS issues) rejects claim', async () => {
+  test('maximum active issue limit (>= 3 active WOCS issues) rejects claim', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 10, title: 'Issue 10' },
-        { number: 11, title: 'Issue 11' }
+        { number: 11, title: 'Issue 11' },
+        { number: 12, title: 'Issue 12' }
       ]
     });
     const event = makeEvent({ body: '/claim', author: 'busyContributor' });
@@ -324,7 +389,28 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_rejected_max_issues');
-    assert.match(client.state.comments[0].body, /at most \*\*two active WOCS issues\*\*/i);
+    assert.match(client.state.comments[0].body, /at most \*\*three active WOCS issues\*\*/i);
+  });
+
+  test('contributor with 2 active issues can claim third issue successfully', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 10, title: 'Issue 10' },
+        { number: 11, title: 'Issue 11' }
+      ]
+    });
+    const event = makeEvent({ body: '/claim', author: 'activeContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-auto-assignment:v1/);
+    assert.match(commentBody, /assignee=activeContributor/);
+    assert.match(commentBody, /expires_at=/);
+    assert.match(commentBody, /six days/i);
+    assert.match(commentBody, /https:\/\/chat\.whatsapp\.com\/GZC6R5GKCpWDbr8ozYPp5q\?s=cl&p=a&iam=2/);
   });
 
   test('ineligible GitHub user API failure handled gracefully', async () => {
@@ -336,20 +422,347 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_failed_api_error');
+    assert.equal(client.state.comments.length, 1);
     assert.match(client.state.comments[0].body, /assignment could not be completed via GitHub API/i);
   });
 
-  test('successful /unclaim by assigned contributor', async () => {
+  test('comment API failure after successful assignment rolls back untracked assignment and surfaces error', async () => {
+    const client = createMockClient({
+      updateCommentError: 'GitHub API 500 updateComment internal error'
+    });
+    let commentCalls = 0;
+    // Allow intent comment to succeed, fail only on confirmation comment
+    const origCreateComment = client.createComment.bind(client);
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) {
+        return origCreateComment(issueNumber, body);
+      }
+      throw new Error('GitHub API 500 createComment internal error');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish on issue #\d+.*was safely rolled back and verified/
+    );
+
+    // Verify contributor was safely rolled back and is no longer assigned
+    assert.deepEqual(client.state.issue.assignees, []);
+  });
+
+  test('getIssue failure immediately after assignment rolls back assignment and surfaces error', async () => {
+    const client = createMockClient();
+    let getIssueCalls = 0;
+    const origGetIssue = client.getIssue.bind(client);
+    client.getIssue = async (num) => {
+      getIssueCalls++;
+      // Call 1: initial eligibility check (succeeds)
+      if (getIssueCalls === 1) {
+        return origGetIssue(num);
+      }
+      // Call 2: post-assignment verification fails
+      if (getIssueCalls === 2) {
+        throw new Error('ETIMEDOUT on post-assignment fetch');
+      }
+      // Subsequent calls (during rollback) succeed
+      return origGetIssue(num);
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Post-assignment verification failed on issue #\d+.*was safely rolled back and verified/
+    );
+
+    // Verified rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+  });
+
+  test('rollback API failure clearly reports failure and that assignment may still be active', async () => {
+    const client = createMockClient({
+      updateCommentError: 'Confirmation API error'
+    });
+    let commentCalls = 0;
+    const origCreateComment = client.createComment.bind(client);
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return origCreateComment(issueNumber, body);
+      throw new Error('Confirmation API error');
+    };
+    // Simulate rollback removeAssignees failure
+    client.removeAssignees = async () => {
+      throw new Error('API removeAssignees 502 Bad Gateway');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*may still be active on GitHub/
+    );
+
+    // Contributor remains assigned because removal failed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
+  });
+
+  test('rollback re-fetch failure clearly reports that assignment may still be active', async () => {
+    const client = createMockClient({
+      updateCommentError: 'Confirmation API error'
+    });
+    let commentCalls = 0;
+    const origCreateComment = client.createComment.bind(client);
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return origCreateComment(issueNumber, body);
+      throw new Error('Confirmation API error');
+    };
+    let getIssueCalls = 0;
+    const origGetIssue = client.getIssue.bind(client);
+    client.getIssue = async (num) => {
+      getIssueCalls++;
+      // Calls 1 (initial check) and 2 (post-assign verification) succeed
+      if (getIssueCalls <= 2) return origGetIssue(num);
+      // Call 3 (during rollback) fails
+      throw new Error('Service Unavailable on rollback re-fetch');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*Failed to re-fetch issue.*may still be active on GitHub/
+    );
+  });
+
+  test('comment API failure skips rollback if sole assignee changed to another contributor', async () => {
+    const client = createMockClient({
+      updateCommentError: 'Network timeout'
+    });
+    let commentCalls = 0;
+    const origCreateComment = client.createComment.bind(client);
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return origCreateComment(issueNumber, body);
+      // Simulate that by the time rollback checks, another maintainer assigned bob
+      client.state.issue.assignees = [{ login: 'bobMaintainer' }];
+      throw new Error('Network timeout');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*not the sole assignee.*may still be active on GitHub/
+    );
+
+    // Verify bob was not removed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'bobMaintainer' }]);
+  });
+
+  test('successful /unclaim by assigned contributor creates durable marker and records bot event', async () => {
+    const assignedAt = new Date('2026-11-20T10:00:00.000Z');
+    const expiresAt = new Date(assignedAt.getTime() + 144 * 3600 * 1000);
     const client = createMockClient({
       issue: { assignees: [{ login: 'currentAssignee' }] }
     });
+    // Seed initial assignment comment
+    client.state.comments.push({
+      id: 1,
+      issueNumber: 101,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: `<!-- wocs-auto-assignment:v1\nissue=101\nassignee=currentAssignee\nassigned_at=${assignedAt.toISOString()}\nexpires_at=${expiresAt.toISOString()}\n-->`,
+      created_at: assignedAt.toISOString()
+    });
+
     const event = makeEvent({ body: '/unclaim', author: 'currentAssignee' });
-    const result = await handleIssueComment({ client, event });
+    const result = await handleIssueComment({ client, event, options: { now: '2026-11-22T10:00:00.000Z' } });
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'unclaim_success');
     assert.equal(client.state.issue.assignees.length, 0);
-    assert.match(client.state.comments[0].body, /unassigned from this issue/i);
+
+    // Comments: 0: initial assignment, 1: voluntary unclaim marker, 2: unassign success response
+    assert.equal(client.state.comments.length, 3);
+    const unclaimMarker = client.state.comments[1].body;
+    assert.match(unclaimMarker, /<!--\s*wocs-voluntary-unclaim:v1/);
+    assert.match(unclaimMarker, /issue=101/);
+    assert.match(unclaimMarker, /assignee=currentAssignee/);
+    assert.match(unclaimMarker, /assigned_at=2026-11-20T10:00:00\.000Z/);
+    assert.match(unclaimMarker, /expires_at=2026-11-26T10:00:00\.000Z/);
+    assert.match(unclaimMarker, /operation_id=unclaim-101-currentAssignee-/);
+
+    assert.match(client.state.comments[2].body, /unassigned from this issue/i);
+
+    // Verify unassignment event actor in production modeling
+    const unassignedEvent = client.state.events.find(e => e.event === 'unassigned');
+    assert.ok(unassignedEvent);
+    assert.equal(unassignedEvent.actor.login, 'github-actions[bot]');
+    assert.equal(unassignedEvent.assignee.login, 'currentAssignee');
+  });
+
+  test('failed voluntary /unclaim marker creation aborts unassignment', async () => {
+    const client = createMockClient({
+      issue: { assignees: [{ login: 'currentAssignee' }] }
+    });
+    // Simulate createComment failure when persisting unclaim marker
+    let createCount = 0;
+    client.createComment = async (issueNumber, body) => {
+      createCount++;
+      if (createCount === 1) {
+        throw new Error('500 Internal Server Error when posting unclaim marker');
+      }
+      client.state.comments.push({ issueNumber, body });
+      return { id: 2, body };
+    };
+
+    const event = makeEvent({ body: '/unclaim', author: 'currentAssignee' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'unclaim_failed_marker_error');
+    // Contributor MUST remain assigned because marker failed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'currentAssignee' }]);
+    assert.match(client.state.comments[0].body, /unassignment could not be initiated due to a GitHub API error/i);
+  });
+
+  test('actual assignment event timestamp anchors 144-hour deadline', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const eventTime = '2026-11-29T12:05:30.000Z';
+    const client = createMockClient({ now: fixedNow });
+    const origAddAssignees = client.addAssignees.bind(client);
+    client.addAssignees = async (num, assignees) => {
+      const res = await origAddAssignees(num, assignees);
+      const ev = client.state.events.find(e => e.event === 'assigned' && e.assignee.login === assignees[0]);
+      if (ev) ev.created_at = eventTime;
+      return res;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'newContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    assert.equal(client.state.comments.length, 1);
+
+    const confirmationComment = client.state.comments[0].body;
+    assert.match(confirmationComment, /assigned_at=2026-11-29T12:05:30\.000Z/);
+    assert.match(confirmationComment, /expires_at=2026-12-05T12:05:30\.000Z/); // exactly 144 hours later
+  });
+
+  test('Test D — missing assignment event history aborts without destructive rollback and posts visible warning', async () => {
+    const client = createMockClient();
+    // Clear events so assignment event cannot be established
+    client.listIssueEvents = async () => [];
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_unverified');
+    assert.equal(result.warning, true);
+
+    // Contributor remains assigned because rollback aborted without verified provenance
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
+
+    // A visible warning is posted, not an invisible HTML-only comment
+    assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /pending manual maintainer verification/i);
+    assert.match(client.state.comments[0].body, /Authoritative assignment event could not be verified/i);
+    // Intent metadata is preserved alongside visible warning
+    assert.match(client.state.comments[0].body, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(client.state.comments[0].body, /assignee=aliceContributor/);
+  });
+
+  test('human reassignment of same contributor before rollback aborts rollback to preserve manual assignment', async () => {
+    const client = createMockClient();
+    client.updateComment = async (id, body) => {
+      // Before confirmation comment fails, maintainer manually reassigns aliceContributor
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: 'maintainerBob', type: 'User' },
+        assignee: { login: 'aliceContributor' }
+      });
+      throw new Error('Confirmation API error');
+    };
+    client.createComment = async (num, body) => {
+      if (client.state.comments.length === 0) {
+        const commentObj = { id: 1, issueNumber: num, body, user: { login: 'github-actions[bot]', type: 'Bot' } };
+        client.state.comments.push(commentObj);
+        return commentObj;
+      }
+      throw new Error('Confirmation API error');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*created or modified by a human maintainer.*may still be active on GitHub/
+    );
+
+    // Contributor was preserved because human reassignment occurred
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
+  });
+
+  test('manual assignment race: maintainer assigns Charlie, bot rolls back only Alice', async () => {
+    const client = createMockClient();
+    const origAddAssignees = client.addAssignees.bind(client);
+    client.addAssignees = async (num, assignees) => {
+      // Simulate maintainer assigning charlieMaintainer concurrently
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date('2026-11-29T12:00:01.000Z').toISOString(),
+        actor: { login: 'projectOwner', type: 'User' },
+        assignee: { login: 'charlieMaintainer' }
+      });
+      const res = await origAddAssignees(num, assignees);
+      // Both charlie and alice now assigned
+      client.state.issue.assignees = [{ login: 'charlieMaintainer' }, { login: assignees[0] }];
+      return client.state.issue;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_rejected_manual_assignment_race');
+    // Charlie is PRESERVED, Alice is REMOVED
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'charlieMaintainer' }]);
+    // Informs Alice that issue was assigned to charlieMaintainer
+    assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /already been assigned to @charlieMaintainer/i);
+  });
+
+  test('ambiguous assignment provenance aborts without destructive rollback', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Issue ends up with multiple assignees, but listIssueEvents fails
+      client.state.issue.assignees = [{ login: 'charlieMaintainer' }, { login: assignees[0] }];
+      return client.state.issue;
+    };
+    client.listIssueEvents = async () => {
+      throw new Error('Events API 500 error');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_ambiguous_race_error');
+    // Both remain assigned - bot does NOT guess or destructively remove maintainer's assignee
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'charlieMaintainer' }, { login: 'aliceContributor' }]);
+    assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /ambiguous concurrent assignment was detected/i);
   });
 
   test('attempted /unclaim by another user is rejected', async () => {
@@ -374,7 +787,7 @@ describe('Issue Command Bot Tests', () => {
     assert.match(client.state.comments[0].body, /Workbench Maintainer Bot Commands/i);
   });
 
-  test('/status shows available and requester eligible when requester has < 2 active issues', async () => {
+  test('/status shows available and requester eligible when requester has < 3 active issues', async () => {
     const client = createMockClient({
       activeWocsIssues: [{ number: 99, title: 'Existing Task' }]
     });
@@ -388,13 +801,33 @@ describe('Issue Command Bot Tests', () => {
     assert.match(commentBody, /Open for claiming/i);
     assert.match(commentBody, /\*\*Eligible\*\*/i);
     assert.match(commentBody, /1 active WOCS issue/i);
+    assert.match(commentBody, /max 3 allowed/i);
   });
 
-  test('/status shows available but requester NOT eligible when requester has >= 2 active issues', async () => {
+  test('/status shows available and requester eligible when requester has 2 active issues', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 98, title: 'Task 1' },
+        { number: 99, title: 'Task 2' }
+      ]
+    });
+    const event = makeEvent({ body: '/status', author: 'eligibleContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'status');
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /\*\*Eligible\*\*/i);
+    assert.match(commentBody, /2 active WOCS issues/i);
+    assert.match(commentBody, /max 3 allowed/i);
+  });
+
+  test('/status shows available but requester NOT eligible when requester has >= 3 active issues', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 88, title: 'Task 1' },
-        { number: 89, title: 'Task 2' }
+        { number: 89, title: 'Task 2' },
+        { number: 90, title: 'Task 3' }
       ]
     });
     const event = makeEvent({ body: '/status', author: 'cappedContributor' });
@@ -405,7 +838,7 @@ describe('Issue Command Bot Tests', () => {
     const commentBody = client.state.comments[0].body;
     assert.match(commentBody, /Open for claiming/i);
     assert.match(commentBody, /Not eligible to claim/i);
-    assert.match(commentBody, /maximum limit: 2/i);
+    assert.match(commentBody, /maximum limit: 3/i);
   });
 
   test('/status distinguishes issue unavailability from requester eligibility', async () => {
@@ -684,7 +1117,10 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
   test('1. One contributor claiming two different issues simultaneously in serialized queue', async () => {
     const client = createMockClient({
       autoTrackActiveWocs: true,
-      activeWocsIssues: [{ number: 10, title: 'Existing Task 10' }], // already has 1 active issue
+      activeWocsIssues: [
+        { number: 10, title: 'Existing Task 10' },
+        { number: 20, title: 'Existing Task 20' }
+      ], // already has 2 active issues
       issues: [
         {
           number: 40,
@@ -703,13 +1139,13 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
       ]
     });
 
-    // Event 1: Contributor claims issue 40
+    // Event 1: Contributor claims issue 40 (becomes 3rd active issue -> approved)
     const event1 = {
       action: 'created',
       issue: { number: 40 },
       comment: { user: { login: 'contributorA', type: 'User' }, body: '/claim' }
     };
-    // Event 2: Contributor claims issue 41
+    // Event 2: Contributor claims issue 41 (attempted 4th active issue -> rejected)
     const event2 = {
       action: 'created',
       issue: { number: 41 },
@@ -722,7 +1158,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     assert.equal(res1.action, 'claim_approved');
     assert.deepEqual(client.state.issues.get(40).assignees, [{ login: 'contributorA' }]);
 
-    // When event2 is processed, contributor now has 2 active issues (10 and 40)
+    // When event2 is processed, contributor now has 3 active issues (10, 20, and 40)
     const res2 = await handleIssueComment({ client, event: event2 });
     assert.equal(res2.handled, true);
     assert.equal(res2.action, 'claim_rejected_max_issues');
@@ -740,11 +1176,26 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     assert.equal(res.action, 'claim_approved');
   });
 
-  test('3. Contributor already having two active WOCS issues is rejected on new claim', async () => {
+  test('2b. Contributor already having two active WOCS issues claims third issue successfully', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 10, title: 'Task 10' },
         { number: 20, title: 'Task 20' }
+      ]
+    });
+    const event = makeEvent({ body: '/claim', author: 'contributorA' });
+    const res = await handleIssueComment({ client, event });
+
+    assert.equal(res.handled, true);
+    assert.equal(res.action, 'claim_approved');
+  });
+
+  test('3. Contributor already having three active WOCS issues is rejected on new claim', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 10, title: 'Task 10' },
+        { number: 20, title: 'Task 20' },
+        { number: 30, title: 'Task 30' }
       ]
     });
     const event = makeEvent({ body: '/claim', author: 'busyContributor' });
@@ -759,6 +1210,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const clientA = createMockClient({
       autoTrackActiveWocs: true,
       activeWocsIssues: [
+        { number: 98, title: 'Task 98' },
         { number: 99, title: 'Task 99' },
         { number: 100, title: 'Task 100' }
       ],
@@ -795,7 +1247,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const unclaimRes = await handleIssueComment({ client: clientA, event: unclaimEvent });
     assert.equal(unclaimRes.action, 'unclaim_success');
 
-    // Claim on #101 executes second: active count is now 1, so claim succeeds
+    // Claim on #101 executes second: active count is now 2, so claim succeeds
     const claimRes = await handleIssueComment({ client: clientA, event: claimEvent });
     assert.equal(claimRes.action, 'claim_approved');
 
@@ -803,6 +1255,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const clientB = createMockClient({
       autoTrackActiveWocs: true,
       activeWocsIssues: [
+        { number: 98, title: 'Task 98' },
         { number: 99, title: 'Task 99' },
         { number: 100, title: 'Task 100' }
       ],
@@ -824,7 +1277,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
       ]
     });
 
-    // Claim executes first: finds 2 active issues, rejected
+    // Claim executes first: finds 3 active issues, rejected
     const claimResB = await handleIssueComment({ client: clientB, event: claimEvent });
     assert.equal(claimResB.action, 'claim_rejected_max_issues');
 
@@ -1019,5 +1472,386 @@ describe('listOpenWocsIssuesForAssignee Client Method Tests', () => {
       async () => client.listOpenWocsIssuesForAssignee('errorUser'),
       /Failed to query open issues/
     );
+  });
+});
+
+describe('Production Bug Fix — Issue #51 Provenance & Visible Feedback Tests', () => {
+  test('Test A — exact Issue #51 regression: claim succeeds when event actor is comment author', async () => {
+    const fixedNow = '2026-11-29T17:23:50.000Z';
+    const client = createMockClient({ now: fixedNow });
+    // In production Issue #51, GitHub REST API recorded the assigned event actor as the comment author
+    client.addAssignees = async (num, assignees) => {
+      const target = client.state.issues.get(num) || client.state.issue;
+      target.assignees = assignees.map(login => ({ login }));
+      for (const login of assignees) {
+        client.state.events.push({
+          event: 'assigned',
+          created_at: '2026-11-29T17:23:53.000Z',
+          actor: { login: 'KartikeyG-world', type: 'User' },
+          assignee: { login }
+        });
+      }
+      return target;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'KartikeyG-world' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'KartikeyG-world' }]);
+
+    // Only one comment exists because intent comment was updated in-place with final confirmation
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+
+    // Must persist correct automated assignment metadata
+    assert.match(commentBody, /<!--\s*wocs-auto-assignment:v1/);
+    assert.match(commentBody, /assignee=KartikeyG-world/);
+    assert.match(commentBody, /assigned_at=2026-11-29T17:23:53\.000Z/);
+    assert.match(commentBody, /expires_at=2026-12-05T17:23:53\.000Z/); // exactly 144 hours later
+
+    // Must have visible markdown text, never an empty/blank box
+    assert.match(commentBody, /claim has been successfully approved/i);
+    const visibleText = commentBody.replace(/<!--[\s\S]*?-->/g, '').trim();
+    assert.ok(visibleText.length > 50, 'Visible confirmation must be present');
+  });
+
+  test('Test B — existing trusted-bot actor (github-actions[bot]) continues to work', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const client = createMockClient({ now: fixedNow });
+    // Default mock uses actor github-actions[bot]
+    const event = makeEvent({ body: '/claim', author: 'standardContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'standardContributor' }]);
+
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /wocs-auto-assignment:v1/);
+    assert.match(commentBody, /claim has been successfully approved/i);
+  });
+
+  test('Test C — different human maintainer assignment is preserved without deletion', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      const target = client.state.issues.get(num) || client.state.issue;
+      // Another maintainer assigned aliceAdmin concurrently
+      target.assignees = [{ login: 'aliceAdmin' }];
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: 'projectOwner', type: 'User' },
+        assignee: { login: 'aliceAdmin' }
+      });
+      return target;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'contributorDan' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_lost_race');
+    // Manual assignment to aliceAdmin is strictly preserved
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceAdmin' }]);
+    assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /already been assigned to @aliceAdmin/i);
+  });
+
+  test('Test D — missing event history publishes visible warning without destructive rollback', async () => {
+    const client = createMockClient();
+    // Simulate events endpoint returning empty array
+    client.listIssueEvents = async () => [];
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_unverified');
+    assert.equal(result.warning, true);
+
+    // Contributor remains assigned — no destructive rollback without verified provenance
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }]);
+
+    // Comment was updated with clear visible warning for contributor and maintainers
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /pending manual maintainer verification/i);
+    assert.match(commentBody, /Authoritative assignment event could not be verified/i);
+    assert.doesNotMatch(commentBody, /claim has been successfully approved/i);
+    // Intent metadata is preserved alongside visible warning for future reconciliation
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
+  });
+
+  test('Test E — post-assignment confirmation failure triggers verified rollback and visible error notice', async () => {
+    const client = createMockClient({ updateCommentError: 'PATCH failed with 500 Internal Error' });
+    let createCount = 0;
+    const origCreate = client.createComment.bind(client);
+    client.createComment = async (num, body) => {
+      createCount++;
+      if (createCount === 1) {
+        // Intent comment succeeds
+        return origCreate(num, body);
+      }
+      if (createCount === 2) {
+        // Fallback confirmation comment fails
+        throw new Error('POST /comments failed with 500');
+      }
+      // Visible rollback failure notice succeeds
+      return origCreate(num, body);
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish on issue #101.*Assignment for @danContributor was safely rolled back and verified/
+    );
+
+    // Contributor was safely rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+
+    // Visible failure notice was published
+    const notice = client.state.comments.find(c => c.body.includes('automated assignment confirmation failed'));
+    assert.ok(notice, 'Visible failure notice must be published');
+    assert.match(notice.body, /Your assignment has been safely rolled back/i);
+  });
+
+  test('Test F — no metadata-only comments: intent and confirmation comments contain visible prose', async () => {
+    const client = createMockClient();
+    let capturedIntentComment = null;
+    const origCreate = client.createComment.bind(client);
+    client.createComment = async (num, body) => {
+      const comment = await origCreate(num, body);
+      if (!capturedIntentComment) {
+        capturedIntentComment = comment.body;
+      }
+      return comment;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await handleIssueComment({ client, event });
+
+    // 1. Initial intent comment must contain visible processing text
+    assert.ok(capturedIntentComment, 'Intent comment must be created');
+    const intentVisible = capturedIntentComment.replace(/<!--[\s\S]*?-->/g, '').trim();
+    assert.ok(intentVisible.length > 20, 'Intent comment must not be exclusively HTML comments');
+    assert.match(intentVisible, /claim request has been received/i);
+
+    // 2. Final updated comment must contain visible text
+    for (const comment of client.state.comments) {
+      const visible = comment.body.replace(/<!--[\s\S]*?-->/g, '').trim();
+      assert.ok(visible.length > 20, `Comment #${comment.id} must contain visible prose`);
+    }
+  });
+
+  test('Test G — concurrent assignment and claim with realistic event actors preserves maintainer assignment', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const client = createMockClient({ now: fixedNow });
+    client.addAssignees = async (num, assignees) => {
+      // In production, maintainer assigned Bob, and GitHub recorded actor: maintainerAdmin
+      client.state.events.push({
+        event: 'assigned',
+        created_at: '2026-11-29T12:00:01.000Z',
+        actor: { login: 'maintainerAdmin', type: 'User' },
+        assignee: { login: 'bobMaintainer' }
+      });
+      // Automated assignment for danContributor recorded actor: danContributor
+      client.state.events.push({
+        event: 'assigned',
+        created_at: '2026-11-29T12:00:02.000Z',
+        actor: { login: 'danContributor', type: 'User' },
+        assignee: { login: 'danContributor' }
+      });
+      client.state.issue.assignees = [{ login: 'bobMaintainer' }, { login: 'danContributor' }];
+      return client.state.issue;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_rejected_manual_assignment_race');
+    // Maintainer assignment to Bob is PRESERVED, Dan is safely rolled back
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'bobMaintainer' }]);
+    assert.equal(client.state.comments.length, 1);
+    assert.match(client.state.comments[0].body, /already been assigned to @bobMaintainer/i);
+  });
+
+  test('updateComment sends PATCH request with comment body', async () => {
+    let capturedUrl = null;
+    let capturedOptions = null;
+    const mockFetch = async (url, options) => {
+      capturedUrl = url;
+      capturedOptions = options;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 789, body: JSON.parse(options.body).body })
+      };
+    };
+
+    const client = createGitHubClient('fake-token', 'KartikeyG-world/pycode-intelligence-workbench', mockFetch);
+    const updated = await client.updateComment(789, 'Updated comment text');
+
+    assert.equal(capturedUrl, 'https://api.github.com/repos/KartikeyG-world/pycode-intelligence-workbench/issues/comments/789');
+    assert.equal(capturedOptions.method, 'PATCH');
+    assert.equal(capturedOptions.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(capturedOptions.body), { body: 'Updated comment text' });
+    assert.equal(updated.id, 789);
+    assert.equal(updated.body, 'Updated comment text');
+  });
+
+  test('updateOrPostComment falls back to createComment when updateComment fails', async () => {
+    const client = createMockClient({ updateCommentError: 'PATCH failed with 500 Internal Error' });
+    const event = makeEvent({ body: '/claim', author: 'fallbackUser' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    // Fallback produces 2 comments: comment 0 (intent) and comment 1 (confirmation fallback)
+    assert.equal(client.state.comments.length, 2);
+    assert.match(client.state.comments[0].body, /claim request has been received/i);
+    assert.match(client.state.comments[1].body, /claim has been successfully approved/i);
+  });
+
+  test('addAssignees throws but server-side assignment succeeded: verified rollback removes user and posts failure notice', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Simulate server-side assignment succeeding before API connection dropped
+      client.state.issue.assignees = assignees.map(login => ({ login }));
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: assignees[0], type: 'User' },
+        assignee: { login: assignees[0] }
+      });
+      throw new Error('ETIMEDOUT');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_failed_api_error');
+    // Assignee was safely rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /automated assignment confirmation failed/i);
+    assert.match(commentBody, /Your assignment has been safely rolled back/i);
+  });
+
+  test('addAssignees throws and server-side assignment succeeded: unverified rollback preserves metadata and posts truthful notice', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Server-side assignment succeeded
+      client.state.issue.assignees = assignees.map(login => ({ login }));
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: assignees[0], type: 'User' },
+        assignee: { login: assignees[0] }
+      });
+      throw new Error('ETIMEDOUT');
+    };
+    // Rollback unassignment fails
+    client.removeAssignees = async () => {
+      throw new Error('403 Forbidden: insufficient permissions to remove assignees');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /addAssignees failed on issue #101.*Rollback could not be verified.*Assignment for @danContributor may still be active on GitHub/
+    );
+
+    // Contributor remains assigned
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }]);
+
+    // Comment retains machine-readable intent metadata and posts truthful warning
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
+    assert.match(commentBody, /Automatic rollback could not be completed or verified/i);
+    assert.match(commentBody, /Your assignment may still be active on GitHub/i);
+    assert.doesNotMatch(commentBody, /Your assignment has been safely rolled back/i);
+  });
+
+  test('post-assignment confirmation failure with unverified rollback posts truthful warning and does not claim successful rollback', async () => {
+    const client = createMockClient({ updateCommentError: 'PATCH failed with 500 Internal Error' });
+    let createCount = 0;
+    const origCreate = client.createComment.bind(client);
+    client.createComment = async (num, body) => {
+      createCount++;
+      if (createCount === 1) {
+        // Initial intent comment succeeds
+        return origCreate(num, body);
+      }
+      if (createCount === 2) {
+        // Confirmation comment fails
+        throw new Error('POST /comments failed with 500');
+      }
+      // Visible failure notice succeeds
+      return origCreate(num, body);
+    };
+
+    // Rollback unassignment fails
+    client.removeAssignees = async () => {
+      throw new Error('403 Forbidden: unable to remove assignees');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish.*Rollback.*could not be verified/
+    );
+
+    // Contributor remains assigned
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }]);
+
+    // Truthful notification posted with intent metadata preserved
+    const failureNotice = client.state.comments.find(c => c.body.includes('automated assignment confirmation encountered an error'));
+    assert.ok(failureNotice, 'Truthful failure notice must be published');
+    assert.match(failureNotice.body, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(failureNotice.body, /assignee=danContributor/);
+    assert.match(failureNotice.body, /Automatic rollback could not be completed or verified/i);
+    assert.match(failureNotice.body, /Your assignment may still be active on GitHub/i);
+    assert.doesNotMatch(failureNotice.body, /Your assignment has been safely rolled back/i);
+  });
+
+  test('Phase 3 ambiguous concurrent race retains intent metadata in warning comment', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const client = createMockClient({ now: fixedNow });
+    client.addAssignees = async (num, assignees) => {
+      // Multiple assignees present, but events cannot verify clear automated vs manual provenance
+      client.state.issue.assignees = [{ login: 'danContributor' }, { login: 'otherContributor' }];
+      // Empty events to simulate ambiguous provenance
+      client.state.events = [];
+      return client.state.issue;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_ambiguous_race_error');
+
+    // Multiple assignees remain intact because rollback aborted to avoid destroying manual assignments
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }, { login: 'otherContributor' }]);
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
+    assert.match(commentBody, /ambiguous concurrent assignment was detected/i);
   });
 });

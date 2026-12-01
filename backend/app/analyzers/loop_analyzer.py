@@ -1,6 +1,13 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
+from app.analyzers.function_index import iter_scope_nodes
+
+
+def _has_own_break(loop: ast.AST) -> bool:
+    """True if ``break`` appears in the loop, ignoring nested def/class/lambda bodies."""
+    return any(isinstance(c, ast.Break) for c in iter_scope_nodes([loop]))
+
 
 class LoopInfo:
     def __init__(
@@ -74,6 +81,9 @@ class LoopInfo:
             max_child_class = ComplexityClass.dominant_of(max_child_class, ch_class)
 
         first_child = self.children[0]
+        if base_class.category in ("unknown", "unsupported"):
+            return base_class
+
         if first_child.is_dependent_on_outer:
             if first_child.dependent_degree == 2.0:
                 return ComplexityClass.polynomial(3.0)
@@ -88,10 +98,12 @@ class LoopAnalyzer:
     def __init__(self):
         self.loops: List[LoopInfo] = []
         self._loop_counter = 0
+        self._root: Optional[ast.AST] = None
 
     def analyze(self, tree: ast.AST, skip_nested_functions: bool = False) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
+        self._root = tree
         self._traverse(tree, current_parent=None, current_depth=1, outer_vars=[], skip_nested_functions=skip_nested_functions)
         return self.loops
 
@@ -108,31 +120,106 @@ class LoopAnalyzer:
         skip_nested_functions: bool = False,
     ):
         for child in ast.iter_child_nodes(node):
-            if skip_nested_functions and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
+            self._process_node(child, current_parent, current_depth, outer_vars, skip_nested_functions)
 
-            if isinstance(child, ast.For):
-                loop_info = self._analyze_for_loop(child, current_parent, current_depth, outer_vars)
-                if current_parent is not None:
-                    current_parent.children.append(loop_info)
-                else:
-                    self.loops.append(loop_info)
+    def _process_node(
+        self,
+        node: ast.AST,
+        current_parent: Optional[LoopInfo],
+        current_depth: int,
+        outer_vars: List[str],
+        skip_nested_functions: bool = False,
+    ):
+        if skip_nested_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if skip_nested_functions and isinstance(node, ast.ClassDef):
+            # The class body runs when the class statement executes, at the
+            # current loop depth; methods inside it are skipped above.
+            for stmt in node.body:
+                self._process_node(stmt, current_parent, current_depth, outer_vars, skip_nested_functions)
+            return
 
-                new_outer = list(outer_vars)
-                if loop_info.variable:
-                    new_outer.append(loop_info.variable)
-
-                self._traverse(child, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
-
-            elif isinstance(child, ast.While):
-                loop_info = self._analyze_while_loop(child, current_parent, current_depth)
-                if current_parent is not None:
-                    current_parent.children.append(loop_info)
-                else:
-                    self.loops.append(loop_info)
-                self._traverse(child, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+        if isinstance(node, ast.For):
+            loop_info = self._analyze_for_loop(node, current_parent, current_depth, outer_vars)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
             else:
-                self._traverse(child, current_parent, current_depth, outer_vars, skip_nested_functions=skip_nested_functions)
+                self.loops.append(loop_info)
+
+            new_outer = list(outer_vars)
+            if loop_info.variable:
+                new_outer.append(loop_info.variable)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        elif isinstance(node, ast.AsyncFor):
+            loop_info = self._analyze_async_for_loop(node, current_parent, current_depth, outer_vars)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
+            else:
+                self.loops.append(loop_info)
+
+            new_outer = list(outer_vars)
+            if loop_info.variable:
+                new_outer.append(loop_info.variable)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        elif isinstance(node, ast.While):
+            loop_info = self._analyze_while_loop(node, current_parent, current_depth)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
+            else:
+                self.loops.append(loop_info)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._process_node(child, current_parent, current_depth, outer_vars, skip_nested_functions)
+
+    def _analyze_async_for_loop(
+        self,
+        node: ast.AsyncFor,
+        parent: Optional[LoopInfo],
+        depth: int,
+        outer_vars: List[str]
+    ) -> LoopInfo:
+        loop_id = self._get_next_id()
+        lineno = getattr(node, "lineno", 0)
+        var_name = self._get_target_name(node.target)
+        iterable_str = ast.unparse(node.iter) if hasattr(ast, "unparse") else "iterable"
+
+        has_break = _has_own_break(node)
+
+        bound_symbol = "unknown"
+        complexity_class = "Unknown"
+        reasoning = f"Asynchronous iteration over '{iterable_str}' with statically unbounded cardinality."
+
+        return LoopInfo(
+            loop_id=loop_id,
+            loop_type="async_for",
+            lineno=lineno,
+            depth=depth,
+            parent_id=parent.loop_id if parent else None,
+            variable=var_name,
+            iterable_str=iterable_str,
+            bound_symbol=bound_symbol,
+            complexity_class=complexity_class,
+            reasoning=reasoning,
+            is_dependent_on_outer=False,
+            dependent_degree=1.0,
+            has_break=has_break,
+        )
 
     def _analyze_for_loop(
         self,
@@ -146,7 +233,7 @@ class LoopAnalyzer:
         var_name = self._get_target_name(node.target)
 
         # Check for break statement in body
-        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+        has_break = _has_own_break(node)
 
         # Inspect iterable
         bound_symbol, complexity_class, reasoning, iterable_str, is_dep, dep_deg = self._inspect_for_iterable(
@@ -307,7 +394,7 @@ class LoopAnalyzer:
         loop_id = self._get_next_id()
         lineno = getattr(node, "lineno", 0)
         cond_str = ast.unparse(node.test) if hasattr(ast, "unparse") else "condition"
-        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+        has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
         bound_symbol = var_modified or "n"
@@ -324,6 +411,12 @@ class LoopAnalyzer:
         else:
             complexity_class = "O(n)"
             reasoning = f"While loop condition '{cond_str}' appears to iterate proportionally to input size."
+            deferred = self._deferred_condition_updates(node)
+            if deferred:
+                reasoning += (
+                    " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled, "
+                    "so no logarithmic bound is assumed (conservative fallback)."
+                )
 
         return LoopInfo(
             loop_id=loop_id,
@@ -351,7 +444,10 @@ class LoopAnalyzer:
         has_mid_calc = False
         updates_low_or_high = False
 
-        for body_node in ast.walk(while_node):
+        # Only updates that run in this loop's own scope can bound it. Bodies of
+        # nested functions and lambdas are deferred, and assignments in a class
+        # body bind class attributes, so none of them update the loop variable.
+        for body_node in iter_scope_nodes([while_node]):
             if isinstance(body_node, ast.Assign):
                 for t in body_node.targets:
                     if isinstance(t, ast.Name):
@@ -389,6 +485,36 @@ class LoopAnalyzer:
             target_var = "search_interval"
 
         return is_halving, is_doubling, is_binary_search, target_var
+
+    def _deferred_condition_updates(self, while_node: ast.While) -> List[str]:
+        """Notes for loop-condition variables updated only via a called nested callable.
+
+        A helper declared with ``nonlocal``/``global`` can rebind a variable of
+        the loop condition when it is invoked from the loop. That effect is
+        interprocedural, so it is reported rather than used as a bound.
+        """
+        cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
+        called = {
+            n.func.id for n in iter_scope_nodes(while_node.body)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
+        if not cond_vars or not called or self._root is None:
+            return []
+        notes = []
+        for func in ast.walk(self._root):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.name not in called:
+                continue
+            rebinds = set()
+            for n in iter_scope_nodes(func.body):
+                if isinstance(n, (ast.Nonlocal, ast.Global)):
+                    rebinds.update(n.names)
+            updated = set()
+            for n in iter_scope_nodes(func.body):
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AugAssign) else []
+                updated.update(t.id for t in targets if isinstance(t, ast.Name))
+            for var in sorted(cond_vars & rebinds & updated):
+                notes.append(f"Condition variable '{var}' is updated only through nested callable '{func.name}'")
+        return list(dict.fromkeys(notes))
 
     def _get_target_name(self, target: ast.AST) -> str:
         if isinstance(target, ast.Name):

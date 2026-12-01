@@ -1,6 +1,13 @@
 import ast
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
-from app.analyzers.function_index import FunctionIndex, FunctionInfo
+from app.analyzers.function_index import (
+    FunctionIndex,
+    FunctionInfo,
+    TRUSTED_CLASS_DECORATORS,
+    TRUSTED_FUNCTION_DECORATORS,
+    _function_annotations,
+    _immediately_invoked_lambdas,
+)
 
 BUILTIN_CONTAINER_METHODS: Set[str] = {
     "append", "extend", "pop", "insert", "remove", "clear",
@@ -31,6 +38,7 @@ class CallSite:
         is_awaited: bool = False,
         is_consumed_generator: bool = False,
         is_builtin: bool = False,
+        is_in_async_loop: bool = False,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -48,6 +56,7 @@ class CallSite:
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
         self.is_builtin = is_builtin
+        self.is_in_async_loop = is_in_async_loop
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -65,6 +74,7 @@ class CallSite:
             "is_awaited": self.is_awaited,
             "is_consumed_generator": self.is_consumed_generator,
             "is_builtin": self.is_builtin,
+            "is_in_async_loop": self.is_in_async_loop,
         }
 
 
@@ -99,6 +109,10 @@ class CallGraph:
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.unresolved_calls: List[CallSite] = []
+        # Class-creation behaviour (custom metaclass, class decorator,
+        # __init_subclass__) whose cost is not modelled, per executing scope:
+        # {"caller_id", "line", "class_name", "reason"}.
+        self.dynamic_class_definitions: List[Dict[str, Any]] = []
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
         self.func_to_scc: Dict[str, int] = {}
@@ -126,7 +140,12 @@ class CallGraph:
     def _extract_calls_from_scope(self, caller_id: str, statements: List[ast.stmt]):
         """Walks statements within a function or module scope, tracking loop nesting and call sites."""
         loop_stack: List[ast.AST] = []
+        # Lambdas whose body runs right away (see function_index); all other
+        # lambda bodies are deferred and their calls are not this scope's.
+        immediate_lambdas: Set[int] = set()
         parent_stack: List[ast.AST] = []
+        # Depth of class bodies being walked: their variable annotations run.
+        class_depth = [0]
 
         caller_info = self.index.functions.get(caller_id)
         caller_params = set(caller_info.parameters) if caller_info else set()
@@ -143,14 +162,33 @@ class CallGraph:
                     parent_stack.pop()
 
             def visit_For(self, node: ast.For):
+                self.visit(node.iter)
+                self.visit(node.target)
                 loop_stack.append(node)
-                self.generic_visit(node)
+                for stmt in node.body:
+                    self.visit(stmt)
                 loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
+
+            def visit_AsyncFor(self, node: ast.AsyncFor):
+                self.visit(node.iter)
+                self.visit(node.target)
+                loop_stack.append(node)
+                for stmt in node.body:
+                    self.visit(stmt)
+                loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
 
             def visit_While(self, node: ast.While):
                 loop_stack.append(node)
-                self.generic_visit(node)
+                self.visit(node.test)
+                for stmt in node.body:
+                    self.visit(stmt)
                 loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
                 pushed = 0
@@ -182,43 +220,74 @@ class CallGraph:
 
             # Decorator expressions and default argument expressions evaluate at definition time in the enclosing scope
             def visit_FunctionDef(self, node: ast.FunctionDef):
+                # A trusted decorator's application is understood; its
+                # arguments still run. Other decorators run as written.
                 for dec in node.decorator_list:
-                    dec_name = ""
-                    if isinstance(dec, ast.Name):
-                        dec_name = dec.id
-                    elif isinstance(dec, ast.Attribute):
-                        dec_name = dec.attr
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            dec_name = dec.func.id
-                        elif isinstance(dec.func, ast.Attribute):
-                            dec_name = dec.func.attr
-                    if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
-                        self.visit(dec)
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_FUNCTION_DECORATORS):
+                        self.visit(part)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
+                if self.outer.index.eager_annotations:
+                    for ann in _function_annotations(node):
+                        self.visit(ann)
                 # Function body is deferred, so do not visit node.body here
 
             def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+                # A trusted decorator's application is understood; its
+                # arguments still run. Other decorators run as written.
                 for dec in node.decorator_list:
-                    dec_name = ""
-                    if isinstance(dec, ast.Name):
-                        dec_name = dec.id
-                    elif isinstance(dec, ast.Attribute):
-                        dec_name = dec.attr
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            dec_name = dec.func.id
-                        elif isinstance(dec.func, ast.Attribute):
-                            dec_name = dec.func.attr
-                    if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
-                        self.visit(dec)
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_FUNCTION_DECORATORS):
+                        self.visit(part)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
+                if self.outer.index.eager_annotations:
+                    for ann in _function_annotations(node):
+                        self.visit(ann)
                 # Async function body is deferred, so do not visit node.body here
 
+            # A class statement runs its decorators, bases, keywords and body
+            # in the enclosing scope when it executes. Methods defined in the
+            # body are handled by visit_FunctionDef (definition-time parts only).
             def visit_ClassDef(self, node: ast.ClassDef):
-                pass
+                for dec in node.decorator_list:
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_CLASS_DECORATORS):
+                        self.visit(part)
+                for base in node.bases:
+                    self.visit(base)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+                class_depth[0] += 1
+                try:
+                    for stmt in node.body:
+                        self.visit(stmt)
+                finally:
+                    class_depth[0] -= 1
+                for line, reason in self.outer.index.class_definition_effects(node):
+                    self.outer.dynamic_class_definitions.append({
+                        "caller_id": caller_id,
+                        "line": line,
+                        "class_name": node.name,
+                        "loop_depth": len(loop_stack),
+                        "reason": reason,
+                    })
+
+            def visit_Lambda(self, node: ast.Lambda):
+                # Defaults run when the lambda is created; the body only when
+                # it is invoked, which is recognised for (lambda: ...)() and
+                # key= callbacks of sorted/min/max/.sort.
+                for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
+                    self.visit(d)
+                if id(node) in immediate_lambdas:
+                    self.visit(node.body)
+
+            def visit_AnnAssign(self, node: ast.AnnAssign):
+                self.visit(node.target)
+                # Local variable annotations never run; module- and class-level
+                # ones run unless annotations are postponed.
+                if (caller_id == "<module>" or class_depth[0]) and self.outer.index.eager_annotations:
+                    self.visit(node.annotation)
+                if node.value is not None:
+                    self.visit(node.value)
 
             def visit_Attribute(self, node: ast.Attribute):
                 # Check if this attribute access is a property getter invocation (not a method call)
@@ -251,6 +320,7 @@ class CallGraph:
                 self.generic_visit(node)
 
             def visit_Call(self, node: ast.Call):
+                immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 callee_name = self.outer._extract_callee_name(node.func)
 
@@ -258,13 +328,18 @@ class CallGraph:
                 is_in_iter_header = False
                 if loop_stack:
                     innermost = loop_stack[-1]
-                    if isinstance(innermost, (ast.For, ast.comprehension)):
+                    if isinstance(innermost, (ast.For, ast.AsyncFor, ast.comprehension)):
                         if innermost.iter is node or any(n is node for n in ast.walk(innermost.iter)):
                             is_in_iter_header = True
 
                 effective_loop_stack = loop_stack[:-1] if is_in_iter_header else loop_stack
                 is_in_loop = len(effective_loop_stack) > 0
                 loop_depth = len(effective_loop_stack)
+                is_in_async_loop = any(
+                    isinstance(l, ast.AsyncFor)
+                    or (isinstance(l, ast.comprehension) and getattr(l, "is_async", 0) == 1)
+                    for l in effective_loop_stack
+                )
                 enclosing_loop_id = (
                     f"loop@{getattr(effective_loop_stack[-1], 'lineno', node.lineno)}"
                     if effective_loop_stack
@@ -275,7 +350,7 @@ class CallGraph:
                 active_loop_vars: Set[str] = set()
                 enclosing_loop_bound_vars: Set[str] = set()
                 for loop in effective_loop_stack:
-                    if isinstance(loop, (ast.For, ast.comprehension)):
+                    if isinstance(loop, (ast.For, ast.AsyncFor, ast.comprehension)):
                         if isinstance(loop.target, ast.Name):
                             active_loop_vars.add(loop.target.id)
                         elif isinstance(loop.target, ast.Tuple):
@@ -290,9 +365,14 @@ class CallGraph:
                             if isinstance(n, ast.Name):
                                 enclosing_loop_bound_vars.add(n.id)
 
-                arg_descs = [self.outer._describe_argument(a) for a in node.args]
+                # Keyword arguments are call arguments too: a keyword-only
+                # parameter can only be supplied by keyword, so classifying
+                # node.args alone could never propagate it (issue #42). The
+                # **kwargs unpacking (a keyword with arg=None) is included as well.
+                call_args = list(node.args) + [kw.value for kw in node.keywords]
+                arg_descs = [self.outer._describe_argument(a) for a in call_args]
                 arg_classifications = self.outer._classify_call_arguments(
-                    node.args, caller_params, active_loop_vars, enclosing_loop_bound_vars
+                    call_args, caller_params, active_loop_vars, enclosing_loop_bound_vars
                 )
 
                 # Check if call is directly awaited
@@ -304,7 +384,7 @@ class CallGraph:
                 is_consumed = False
                 if len(parent_stack) >= 2:
                     direct_p = parent_stack[-2]
-                    if isinstance(direct_p, ast.For) and direct_p.iter is node:
+                    if isinstance(direct_p, (ast.For, ast.AsyncFor)) and direct_p.iter is node:
                         is_consumed = True
                     elif isinstance(direct_p, ast.Call) and isinstance(direct_p.func, ast.Name):
                         if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "sorted", "enumerate", "zip"):
@@ -340,6 +420,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=is_consumed,
                         is_builtin=False,
+                        is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     self.outer.adj_list.setdefault(caller_id, set()).add(callee_id)
@@ -363,6 +444,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=is_consumed,
                         is_builtin=is_builtin,
+                        is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     # Only register true unresolved external calls without cost models
@@ -386,6 +468,10 @@ class CallGraph:
         enclosing_loop_bound_vars = enclosing_loop_bound_vars or set()
         classifications: List[Dict[str, Any]] = []
         for a in args:
+            # Unpack *args so the wrapped name is classified like a plain
+            # argument (issue #42); a Starred node alone fell through to UNKNOWN.
+            if isinstance(a, ast.Starred):
+                a = a.value
             if isinstance(a, ast.Constant):
                 classifications.append({"category": "CONSTANT", "detail": str(a.value)})
             elif isinstance(a, ast.Name):
