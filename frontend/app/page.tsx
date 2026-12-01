@@ -133,7 +133,7 @@ export default function Home() {
         backendStatus={backendHealth}
         onOpenHistory={() => setIsHistoryOpen(true)}
         onOpenReport={() => setIsReportOpen(true)}
-        hasResult={!!analysisResult && analysisResult.success}
+        hasResult={!!analysisResult && (analysisResult.success || analysisResult.analysis_status === "UNSUPPORTED")}
       />
 
       {/* Main Workspace */}
@@ -217,8 +217,16 @@ export default function Home() {
           )}
 
           {/* Active Analysis Dashboard */}
-          {!isLoading && analysisResult && analysisResult.success && (
+          {!isLoading && analysisResult && (analysisResult.success || analysisResult.analysis_status === "UNSUPPORTED") && (
             <div className="space-y-4">
+              {analysisResult.analysis_status === "UNSUPPORTED" && (
+                <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-rose-200">
+                  <h2 className="font-semibold">Analysis Unsupported</h2>
+                  <p className="mt-1 text-sm">A reliable complexity bound could not be determined. The following information is diagnostic only.</p>
+                  {analysisResult.confidence_reasons?.map((reason, index) => <p key={index} className="mt-1 text-xs">{reason}</p>)}
+                  {analysisResult.limitations?.map((item, index) => <p key={index} className="mt-1 text-xs">{item}</p>)}
+                </div>
+              )}
               {/* Persistence Failure Warning */}
               {analysisResult.persistence_status === "failed" && (
                 <div
